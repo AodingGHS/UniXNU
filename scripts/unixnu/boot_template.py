@@ -89,7 +89,7 @@ def compressed_volume(firmware):
                 # memlimit that other builds accept. Retry with the auto format and no limit before
                 # calling the volume invalid.
                 try:
-                    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_AUTO)
+                    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_AUTO, memlimit=MAX_FV * 2)
                     expanded = decoder.decompress(section[data_at:], max_length=MAX_FV + 1)
                 except lzma.LZMAError:
                     raise Error(f'invalid compressed firmware volume: {first_error}') from first_error

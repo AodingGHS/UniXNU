@@ -34,8 +34,6 @@ def _add_error(self, test, err):
     return _ORIGINAL_ADD_ERROR(self, test, err)
 
 
-unittest.TestResult.addError = _add_error
-
 _ORIGINAL_ADD_SUB_TEST = unittest.TestResult.addSubTest
 
 
@@ -47,7 +45,17 @@ def _add_sub_test(self, test, subtest, err):
     return _ORIGINAL_ADD_SUB_TEST(self, test, subtest, err)
 
 
-unittest.TestResult.addSubTest = _add_sub_test
+
+
+
+def setUpModule():
+    unittest.TestResult.addError = _add_error
+    unittest.TestResult.addSubTest = _add_sub_test
+
+
+def tearDownModule():
+    unittest.TestResult.addError = _ORIGINAL_ADD_ERROR
+    unittest.TestResult.addSubTest = _ORIGINAL_ADD_SUB_TEST
 
 
 LOADER = '1b64af87-8415-4b57-9b16-680d70913b9f'
