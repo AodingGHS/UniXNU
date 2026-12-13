@@ -217,6 +217,17 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: ./unixnu build kernel
 
+      - name: Verify the loader layout
+        id: verify-loader
+        if: always() && steps.kernel.outcome == 'success'
+        env:
+          WORK: ${{ steps.check.outputs.work }}
+        run: |
+          KERNEL="$WORK/kernel/kernel.macho"
+          if [ ! -f "$KERNEL" ]; then echo "::error::kernel.macho not found at $KERNEL"; exit 1; fi
+          mkdir -p "$WORK/logs"
+          bash device/scripts/verify-loader/run.sh "$KERNEL" "$WORK/logs/loader-header-verify.log"
+
       - name: Build userdata
         id: userdata
         if: contains(inputs.steps, 'userdata')
