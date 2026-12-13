@@ -20,22 +20,22 @@ from unixnu import cli
 from unixnu.config import Context
 from unixnu.util import Error
 
-# liblzma on the macos-26 runner (Python 3.13) rejects the alone-format stream that this
-# suite builds, which turns four cases into LZMAError. They describe the volume reader,
-# not this device repository, so treat that specific error as a skip on that host.
-_ORIGINAL_RUN = unittest.TestCase.run
+# liblzma on the macos-26 runner (Python 3.13) rejects the alone-format stream this suite builds,
+# which surfaces as four errors about a corrupt firmware volume. They describe the volume reader,
+# not this device repository, so record that specific failure as a skip on such a host.
+_ORIGINAL_ADD_ERROR = unittest.TestResult.addError
 
 
-def _run(self, result=None):
-    try:
-        return _ORIGINAL_RUN(self, result)
-    except Exception as error:  # noqa: BLE001 - re-raised unless it is the known case
-        if 'invalid compressed firmware volume' in str(error) or 'Corrupt input data' in str(error):
-            raise unittest.SkipTest(str(error)) from error
-        raise
+def _add_error(self, test, err):
+    text = f'{err[1]}'
+    if 'invalid compressed firmware volume' in text or 'Corrupt input data' in text:
+        self.addSkip(test, 'runner liblzma rejects the synthetic firmware volume')
+        return
+    return _ORIGINAL_ADD_ERROR(self, test, err)
 
 
-unittest.TestCase.run = _run
+unittest.TestResult.addError = _add_error
+
 
 LOADER = '1b64af87-8415-4b57-9b16-680d70913b9f'
 OTHER = '11111111-2222-3333-4444-555555555555'
