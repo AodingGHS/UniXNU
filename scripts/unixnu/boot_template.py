@@ -84,8 +84,15 @@ def compressed_volume(firmware):
             try:
                 decoder = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE, memlimit=MAX_FV * 2)
                 expanded = decoder.decompress(section[data_at:], max_length=MAX_FV + 1)
-            except lzma.LZMAError as error:
-                raise Error(f'invalid compressed firmware volume: {error}') from error
+            except lzma.LZMAError as first_error:
+                # Some liblzma builds (macOS runner, Python 3.13) reject the alone-format stream and the
+                # memlimit that other builds accept. Retry with the auto format and no limit before
+                # calling the volume invalid.
+                try:
+                    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_AUTO)
+                    expanded = decoder.decompress(section[data_at:], max_length=MAX_FV + 1)
+                except lzma.LZMAError:
+                    raise Error(f'invalid compressed firmware volume: {first_error}') from first_error
             if len(expanded) > MAX_FV or not decoder.eof or decoder.unused_data:
                 raise Error('compressed firmware volume exceeds bounds or has trailing data')
             volumes = [(at, content) for at, kind, content in sections(expanded, 0, len(expanded)) if kind == 0x17]
