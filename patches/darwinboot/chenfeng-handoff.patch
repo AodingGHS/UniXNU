@@ -1,0 +1,261 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 0d76d14..a3326c9 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -60,6 +60,7 @@ STATIC EFI_HANDLE  mImage;
+ UINT64 EFIAPI DarwinCurrentEl (VOID);
+ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
+ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
++STATIC VOID DarwinBreadcrumb (UINT64 FrameBuffer, UINT64 Stride, UINT64 Depth);
+ 
+ #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
+ 
+@@ -927,6 +928,145 @@ LocateInputs (
+   Inputs[DARWIN_INPUT_PAYLOAD_DISK].State |= DARWIN_INPUT_VERIFIED;
+ }
+ 
++
++// ---- reboot to fastboot ------------------------------------------------------------------
++// Write the AOSP bootloader control block ("boot-fastboot") into the misc partition and reset, so
++// the next ABL pass lands in fastboot instead of Android. Triggered by the payload file
++// \EFI\UniXNU\Payloads\fastboot (any content).
++
++#pragma pack(1)
++typedef struct {
++  EFI_GUID Type;
++  EFI_GUID Unique;
++  UINT64   First;
++  UINT64   Last;
++  UINT64   Attributes;
++  CHAR16   Name[36];
++} DARWIN_MISC_ENTRY;
++
++typedef struct {
++  UINT64   Signature;
++  UINT32   Revision;
++  UINT32   HeaderSize;
++  UINT32   HeaderCrc;
++  UINT32   Reserved;
++  UINT64   MyLba;
++  UINT64   AlternateLba;
++  UINT64   FirstUsable;
++  UINT64   LastUsable;
++  EFI_GUID DiskGuid;
++  UINT64   PartitionEntryLba;
++  UINT32   NumberOfEntries;
++  UINT32   EntrySize;
++  UINT32   EntriesCrc;
++} DARWIN_MISC_HEADER;
++#pragma pack()
++
++static BOOLEAN
++MiscEntryName (
++  CONST DARWIN_MISC_ENTRY  *Entry
++  )
++{
++  CONST CHAR16 *Want = L"misc";
++  UINTN         index;
++
++  for (index = 0; Want[index] != 0; index++) {
++    if (Entry->Name[index] != Want[index]) {
++      return FALSE;
++    }
++  }
++  return TRUE;
++}
++
++static EFI_STATUS WriteFastbootBcb (VOID);
++
++static EFI_STATUS
++RebootToFastboot (
++  VOID
++  )
++{
++  EFI_HANDLE             *handles;
++  UINTN                   count;
++  UINTN                   index;
++  EFI_STATUS              status;
++  EFI_BLOCK_IO_PROTOCOL  *disk;
++  UINT8                   header[512];
++  DARWIN_MISC_HEADER     *gpt;
++  DARWIN_MISC_ENTRY      *entries;
++  UINTN                   bytes;
++  UINTN                   entry;
++
++  handles = NULL;
++  count   = 0;
++  status  = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &count, &handles);
++  if (EFI_ERROR (status)) {
++    return status;
++  }
++  for (index = 0; index < count; index++) {
++    if (EFI_ERROR (gBS->HandleProtocol (handles[index], &gEfiBlockIoProtocolGuid, (VOID **)&disk)) ||
++        (disk->Media == NULL) || disk->Media->LogicalPartition || (disk->Media->BlockSize != 512)) {
++      continue;
++    }
++    if (EFI_ERROR (disk->ReadBlocks (disk, disk->Media->MediaId, 1, sizeof (header), header))) {
++      continue;
++    }
++    gpt = (DARWIN_MISC_HEADER *)header;
++    if (gpt->Signature != 0x5452415020494645ULL) {
++      continue;
++    }
++    if ((gpt->NumberOfEntries == 0) || (gpt->NumberOfEntries > 128) || (gpt->EntrySize != 128)) {
++      continue;
++    }
++    bytes   = gpt->NumberOfEntries * gpt->EntrySize;
++    entries = AllocatePool (bytes);
++    if (entries == NULL) {
++      continue;
++    }
++    if (!EFI_ERROR (disk->ReadBlocks (disk, disk->Media->MediaId, gpt->PartitionEntryLba, bytes, entries))) {
++      for (entry = 0; entry < gpt->NumberOfEntries; entry++) {
++        UINT8 bcb[512];
++
++        if (!MiscEntryName (&entries[entry])) {
++          continue;
++        }
++        ZeroMem (bcb, sizeof (bcb));
++        AsciiStrCpyS ((CHAR8 *)bcb, 32, "boot-fastboot");
++        Print (L"DARWINBOOT: misc at LBA %lx, writing boot-fastboot\n", entries[entry].First);
++        status = disk->WriteBlocks (disk, disk->Media->MediaId, entries[entry].First, sizeof (bcb), bcb);
++        if (!EFI_ERROR (status)) {
++          disk->FlushBlocks (disk);
++          FreePool (entries);
++          FreePool (handles);
++          return EFI_SUCCESS;
++        }
++      }
++    }
++    FreePool (entries);
++  }
++  FreePool (handles);
++  return EFI_NOT_FOUND;
++}
++
++static EFI_STATUS
++WriteFastbootBcb (
++  VOID
++  )
++{
++  return RebootToFastboot ();   // writes the block only; the caller decides about resetting
++}
++
++static VOID
++ResetToFastboot (
++  VOID
++  )
++{
++  if (!EFI_ERROR (WriteFastbootBcb ())) {
++    Print (L"DARWINBOOT: resetting to fastboot\n");
++  }
++  gST->RuntimeServices->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++  CpuDeadLoop ();
++}
++
+ STATIC
+ EFI_STATUS
+ EFIAPI
+@@ -1046,6 +1186,31 @@ Boot (
+   if (EFI_ERROR (Status)) { return Status; }
+   Status = Fs->OpenVolume (Fs, &Root);
+   if (EFI_ERROR (Status)) { return Status; }
++  {
++    CHAR16  MarkerPath[256];
++    UINTN   Length;
++    UINT8  *Marker;
++    UINTN   MarkerSize;
++
++    Length = StrLen (Request->KernelPath);
++    if ((Length > 0) && (Length < 240)) {
++      CopyMem (MarkerPath, Request->KernelPath, Length * sizeof (CHAR16));
++      MarkerPath[Length] = 0;
++      while ((Length > 0) && (MarkerPath[Length - 1] != L'\\')) {
++        Length--;
++      }
++      StrCpyS (&MarkerPath[Length], 256 - Length, L"fastboot");
++      Marker     = NULL;
++      MarkerSize = 0;
++      if (!EFI_ERROR (ReadFile (Root, MarkerPath, 64, (VOID **)&Marker, &MarkerSize))) {
++        if (Marker != NULL) {
++          FreePool (Marker);
++        }
++        Print (L"DARWINBOOT: fastboot marker %s: writing boot-fastboot, booting on\n", MarkerPath);
++        WriteFastbootBcb ();
++      }
++    }
++  }
+   Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   Status = ParseKernel (Image, ImageSize, &Kernel);
+@@ -1418,8 +1583,8 @@ Boot (
+     Status = gBS->ExitBootServices (mImage, Key);
+     if (!EFI_ERROR (Status)) {
+       if (Excluded == NULL) {
++        DarwinBreadcrumb (Video[0], Video[2], Video[5]);
+         DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
+-        CpuDeadLoop ();
+       }
+       // The usable memory behind the head leaves the data cache as the head does in DarwinEnter. An excluded
+       // range is not touched: the firmware may not even map it.
+@@ -1429,8 +1594,8 @@ Boot (
+         Cursor = DarwinRangeBase (Excluded, Index) + DarwinRangeSize (Excluded, Index);
+       }
+       if (Address + WindowSize > Cursor) { DarwinFlush (Cursor, Address + WindowSize - Cursor); }
++      DarwinBreadcrumb (Video[0], Video[2], Video[5]);
+       DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, HeadSize, Video[0], Video[2] * Video[4]);
+-      CpuDeadLoop ();
+     }
+     if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
+   }
+@@ -1447,9 +1612,38 @@ Fail:
+   if (Map != NULL) { FreePool (Map); }
+   if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (Allocated)); }
+   Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
++  //
++  // chenfeng bring-up: keep the refusal reason on screen instead of flashing
++  // past it on the way back to the bootloader menu.
++  //
++  CpuDeadLoop ();
+   return Status;
+ }
+ 
++STATIC VOID
++DarwinBreadcrumb (
++  UINT64 FrameBuffer,
++  UINT64 Stride,
++  UINT64 Depth
++  )
++{
++  //
++  // Paint a magenta block in the top-left corner and leave it there. It is the
++  // last thing this loader draws before the kernel takes over, so seeing it on
++  // the panel proves the hand-off happened even when the kernel dies silently.
++  //
++  if ((FrameBuffer != 0) && (Depth == 32) && (Stride >= 2048)) {
++    volatile UINT32 *Screen = (volatile UINT32 *)(UINTN)FrameBuffer;
++    UINTN            Row;
++    UINTN            Column;
++    for (Row = 0; Row < 64; Row++) {
++      for (Column = 0; Column < 512; Column++) {
++        Screen[(Row * (Stride / 4)) + Column] = 0x00FF00FF;
++      }
++    }
++  }
++}
++
+ STATIC UNIXNU_LOADER_PROTOCOL mLoader = { UNIXNU_LOADER_REVISION, Boot };
+ 
+ STATIC
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
+index 4d403b8..ec2184e 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -38,6 +38,7 @@
+   gEfiGraphicsOutputProtocolGuid ## CONSUMES
+   gEfiBlockIoProtocolGuid ## SOMETIMES_CONSUMES
+   gEfiDecompressProtocolGuid ## SOMETIMES_CONSUMES
++  gEfiPartitionInfoProtocolGuid                ## CONSUMES
+ 
+ [Guids]
+   gEfiFileInfoGuid

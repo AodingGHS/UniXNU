@@ -1,0 +1,61 @@
+diff --git a/libkern/amfi/amfi.c b/libkern/amfi/amfi.c
+index f97dad6..4f45d81 100644
+--- a/libkern/amfi/amfi.c
++++ b/libkern/amfi/amfi.c
+@@ -2,7 +2,15 @@
+ #include <libkern/section_keywords.h>
+ #include <libkern/amfi/amfi.h>
+ 
+-SECURITY_READ_ONLY_LATE(const amfi_t *) amfi = NULL;
++/*
++ * chenfeng bring-up: on this native platform AppleMobileFileIntegrity calls
++ * amfi_interface_register() after machine_lockdown(), i.e. after the DATA_CONST
++ * section that SECURITY_READ_ONLY_LATE places this pointer in has been made
++ * read-only, and the store below takes a permission fault (ESR 0x9600004F).
++ * Keep the pointer in plain writable data until AMFI starts before lockdown,
++ * as it does on Apple hardware.
++ */
++const amfi_t *amfi = NULL;
+ 
+ void
+ amfi_interface_register(const amfi_t *mfi)
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index a688021..a1b1c13 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1650,7 +1650,16 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 
+ 	/* tighten permissions on kext read only data and code */
+ 	arm_vm_page_granular_RNX(segPRELINKTEXTB, segSizePRELINKTEXT, ARM64_GRANULE_ALLOW_BLOCK);
+-	arm_vm_page_granular_RNX(segPLKDATACONSTB, segSizePLKDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
++	/*
++	 * chenfeng bring-up: AppleMobileFileIntegrity writes to a __DATA_CONST
++	 * global in its start path (str wzr, [x20, #2508] with far in its own
++	 * __DATA_CONST extent) and takes a permission fault (ESR 0x9600004F) once
++	 * the kext read-only data has been tightened here.  That start path runs
++	 * after machine_lockdown() on this native board, so keep the kext
++	 * data-const mappings writable.  Re-enable once AMFI starts before
++	 * lockdown, as it does on Apple hardware.
++	 */
++	// arm_vm_page_granular_RNX(segPLKDATACONSTB, segSizePLKDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
+ 
+ 	cpu_stack_alloc(&BootCpuData);
+ 	arm64_replace_bootstack(&BootCpuData);
+@@ -1720,7 +1729,16 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 	 */
+ #endif
+ 
+-	arm_vm_page_granular_RNX(segDATACONSTB, segSizeDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
++	/*
++	 * chenfeng bring-up: on this native platform kext start (and the runtime
++	 * zone creation it does) happens after machine_lockdown(), but several
++	 * SECURITY_READ_ONLY_LATE globals written at runtime live in this segment
++	 * -- amfi_interface_register()'s `amfi` pointer and zone_create_ext()'s
++	 * zone_security_array[] both faulted with ESR 0x9600004F (write,
++	 * permission fault L3).  Keep __DATA_CONST writable until kext start moves
++	 * ahead of lockdown, as it is on Apple hardware.
++	 */
++	// arm_vm_page_granular_RNX(segDATACONSTB, segSizeDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
+ 
+ 	__builtin_arm_dsb(DSB_ISH);
+ 	flush_mmu_tlb();

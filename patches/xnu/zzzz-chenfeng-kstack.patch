@@ -1,0 +1,15 @@
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index f5fac37..8d681dd 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -309,7 +309,9 @@ extern uint64_t                 gDramBase, gDramSize;
+ #if KASAN
+ /* Increase the stack sizes to account for the redzones that get added to every
+  * stack object. */
+-# define KERNEL_STACK_SIZE      (4*4*4096)
++/* CHENFENG_KSTACK: the prelinked iPad kext world zeroes more than the
++ * default 16-page kernel stack during early boot; give it 32 pages. */
++# define KERNEL_STACK_SIZE      (8*4*4096)
+ #elif DEBUG
+ /**
+  * Increase the stack size to account for less efficient use of stack space when

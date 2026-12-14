@@ -232,6 +232,11 @@ def build(ctx, kernel=None):
             command += ['--unique-chip-id', seed]
         if data:
             command.append('--packed-data-ramdisk' if adt.get('packed_data_ramdisk') else '--data-ramdisk')
+        elif adt.get('boot_ramdisk'):
+            # chenfeng bring-up: describe the boot ramdisk itself (the payload image
+            # the loader copies into its window) as /chosen/memory-map/RAMDisk, so the
+            # kernel creates /dev/md0 and `rd=md0` can mount it as the root volume.
+            command.append('--data-ramdisk')
         if trust:
             command.append('--trust-cache')
         if addon:

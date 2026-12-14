@@ -1,0 +1,145 @@
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+index 038e044..c97f1f4 100644
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -103,7 +103,10 @@ trust_cache_runtime_init(void)
+ 
+ 	/* AMFI interface needs to be available */
+ 	if (amfi == NULL) {
+-		panic("amfi interface not available");
++		/* CHENFENG_NO_AMFI_TRUSTCACHE: AMFI registers after these initialisers
++		 * in this boot order; skip the runtime instead of halting. */
++		printf("trust_cache: no AMFI interface yet; trust cache disabled\n");
++		return;
+ 	} else if (amfi->TrustCache.version < 2) {
+ 		panic("amfi interface is stale: %u", amfi->TrustCache.version);
+ 	}
+@@ -303,7 +306,10 @@ trust_cache_runtime_init(void)
+ 
+ 	/* AMFI interface needs to be available */
+ 	if (amfi == NULL) {
+-		panic("amfi interface not available");
++		/* CHENFENG_NO_AMFI_TRUSTCACHE: AMFI registers after these initialisers
++		 * in this boot order; skip the runtime instead of halting. */
++		printf("trust_cache: no AMFI interface yet; trust cache disabled\n");
++		return;
+ 	} else if (amfi->TrustCache.version < 2) {
+ 		panic("amfi interface is stale: %u", amfi->TrustCache.version);
+ 	}
+@@ -474,7 +480,10 @@ trust_cache_runtime_init(void)
+ 
+ 	/* AMFI interface needs to be available */
+ 	if (amfi == NULL) {
+-		panic("amfi interface not available");
++		/* CHENFENG_NO_AMFI_TRUSTCACHE: AMFI registers after these initialisers
++		 * in this boot order; skip the runtime instead of halting. */
++		printf("trust_cache: no AMFI interface yet; trust cache disabled\n");
++		return;
+ 	} else if (amfi->TrustCache.version < 2) {
+ 		panic("amfi interface is stale: %u", amfi->TrustCache.version);
+ 	}
+@@ -1002,6 +1011,12 @@ load_static_trust_cache(void)
+ 		return;
+ 	}
+ 
++	/* CHENFENG_NO_AMFI_LOAD: nothing can load the static cache without AMFI. */
++	if (amfi == NULL) {
++		printf("unable to load static trust cache: AMFI interface not available\n");
++		return;
++	}
++
+ 	if (amfi->TrustCache.version < 1) {
+ 		/* AMFI change hasn't landed in the build */
+ 		printf("unable to load static trust cache: interface not supported\n");
+diff --git a/osfmk/arm64/loose_ends.c b/osfmk/arm64/loose_ends.c
+index b6bb324..5cf3d45 100644
+--- a/osfmk/arm64/loose_ends.c
++++ b/osfmk/arm64/loose_ends.c
+@@ -923,3 +923,23 @@ apply_func_phys(
+ 
+ 	return func((void*)phystokv(dst64), bytes, arg);
+ }
++
++
++#if defined(XNU_SHENG_PMGR) && XNU_SHENG_PMGR
++#include <kern/startup.h>
++extern void sheng_pmgr_run(void);
++static boolean_t sheng_pmgr_ran = FALSE;
++
++/* CHENFENG_PMGR_EARLY: the original AMFI kext starts before bsd_init and will
++ * not register its interface while the PMGR bridge is missing, so run the
++ * bridge as an EARLY_BOOT startup. */
++void
++sheng_pmgr_run_once(void)
++{
++	if (!sheng_pmgr_ran) {
++		sheng_pmgr_ran = TRUE;
++		sheng_pmgr_run();
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, sheng_pmgr_run_once);
++#endif
+diff --git a/osfmk/prng/entropy.c b/osfmk/prng/entropy.c
+index d57d48c..f77a816 100644
+--- a/osfmk/prng/entropy.c
++++ b/osfmk/prng/entropy.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <libkern/crypto/crypto_internal.h>
+ #include <libkern/crypto/sha2.h>
+ #include <libkern/crypto/crypto.h>
+ #include <os/atomic_private.h>
+@@ -195,11 +196,21 @@ entropy_analysis_store(entropy_sample_t sample)
+ 
+ #endif  // ENTROPY_ANALYSIS_SUPPORTED
+ 
++/* CHENFENG_ENTROPY_ORDER: the source corecrypto provider calls
++ * register_and_init_prng() before it registers g_crypto_funcs, so the
++ * first SHA512 calls have no dispatch table. */
++static SECURITY_READ_ONLY_LATE(bool) entropy_sha512_ready;
++
+ __startup_func
+ void
+ entropy_init(void)
+ {
+-	SHA512_Init(&entropy_data.sha512_ctx);
++	if (__improbable(g_crypto_funcs == NULL)) {
++		entropy_sha512_ready = false;
++	} else {
++		SHA512_Init(&entropy_data.sha512_ctx);
++		entropy_sha512_ready = true;
++	}
+ 
+ 	lck_grp_init(&entropy_data.lock_group, "entropy-data", LCK_GRP_ATTR_NULL);
+ 	lck_mtx_init(&entropy_data.mutex, &entropy_data.lock_group, LCK_ATTR_NULL);
+@@ -471,6 +482,10 @@ entropy_health_test(uint32_t sample_count, entropy_sample_t *samples, __assert_o
+ int32_t
+ entropy_provide(size_t *entropy_size, void *entropy, __unused void *arg)
+ {
++	if (__improbable(!entropy_sha512_ready)) {
++		*entropy_size = 0;
++		return 0;
++	}
+ #if (DEVELOPMENT || DEBUG)
+ 	if (*entropy_size < SHA512_DIGEST_LENGTH) {
+ 		panic("[entropy_provide] recipient entropy buffer is too small");
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index c52f0ab..b0f5848 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -264,7 +264,12 @@ void
+ register_and_init_prng(struct cckprng_ctx *ctx, const struct cckprng_funcs *funcs)
+ {
+ 	assert(cpu_number() == master_cpu);
+-	assert(!prng_ready);
++	/* CHENFENG_SINGLE_PRNG: the source provider registers during EARLY_BOOT
++	 * and the original corecrypto kext registers again at its kmod_start.
++	 * Keep the newest provider instead of asserting. */
++	if (__improbable(prng_ready)) {
++		printf("corecrypto: PRNG registered again, re-initialising\n");
++	}
+ 
+ 	entropy_init();
+ 
